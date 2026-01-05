@@ -522,10 +522,7 @@ def main():
                     strategies = PredictionStrategies(euro_stats)
 
                     # Initialize ensemble strategies
-                    ensemble_strategies = EnsembleStrategies(
-                        base_strategies=strategies,
-                        historical_data=st.session_state.processed_data
-                    )
+                    ensemble_strategies = EnsembleStrategies(base_strategies=strategies)
                 except Exception as e:
                     st.error(f"Error initializing prediction strategies: {str(e)}")
                     strategies = None
