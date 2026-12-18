@@ -32,10 +32,12 @@ try:
         plot_trend_over_time,
         create_all_visualizations
     )
-    from src.utils.backtesting import StrategyBacktester, quick_backtest
+    from src.utils.backtesting import quick_backtest, RANDOM_BASELINE, BETTER
 except ImportError as e:
     logging.warning(f"Strategy modules not found. Some features may be unavailable. Error: {str(e)}")
     # Define fallback functions
+    RANDOM_BASELINE, BETTER = "Random baseline", "better than chance"
+
     def get_strategy_info_text():
         return "Strategy information not available."
     def get_ordered_strategy_list():
@@ -68,16 +70,16 @@ st.set_page_config(
 
 
 @st.cache_data(ttl=3600, show_spinner=False)  # Cache for 1 hour
-def run_comprehensive_backtest(lottery_type: str, num_predictions: int = 20, _cache_version: int = 2):
+def run_comprehensive_backtest(lottery_type: str, num_predictions: int = 20, _cache_version: int = 3):
     """
-    Run comprehensive backtest of all strategies.
+    Run the walk-forward backtest of all strategies against chance.
 
     Cached to avoid re-running on every page load.
     Results cached for 1 hour (3600 seconds).
 
     Args:
         lottery_type: "euromillions" or "french_loto"
-        num_predictions: Number of predictions per strategy
+        num_predictions: Grids played per test draw
         _cache_version: Internal version for cache invalidation (increment to force refresh)
 
     Returns:
@@ -92,6 +94,67 @@ def run_comprehensive_backtest(lottery_type: str, num_predictions: int = 20, _ca
         import traceback
         logger.error(f"Traceback: {traceback.format_exc()}")
         return None
+
+
+def render_backtest_results(results, bonus_label: str, compact: bool = False):
+    """Show walk-forward backtest results next to what pure chance gives."""
+    failed = results[results['error'].notna()]
+    scored = results[results['error'].isna()]
+    strategies_scored = scored[scored['strategy'] != RANDOM_BASELINE]
+
+    def show_failures():
+        if len(failed) > 0:
+            with st.expander(f"⚠️ {len(failed)} Strategy Errors", expanded=len(strategies_scored) == 0):
+                for _, row in failed.iterrows():
+                    st.error(f"**{row['strategy']}**: {row['error']}")
+
+    if len(strategies_scored) == 0 or 'verdict' not in scored.columns:
+        st.error("Backtest failed for every strategy. Please check your data.")
+        show_failures()
+        return
+
+    reference = scored.iloc[0]
+    draws, grids = int(reference['total_tests']), int(reference['total_predictions'])
+    winners = strategies_scored[strategies_scored['verdict'] == BETTER]
+    if len(winners) == 0:
+        st.info(
+            f"**No strategy beats chance.** Over the last {draws} draws ({grids} grids per strategy), "
+            f"none of the {len(strategies_scored)} strategies tested scores better than random picks."
+        )
+    else:
+        st.success(
+            f"**{', '.join(winners['strategy'])}** scored above chance over the last {draws} draws, "
+            f"even after correcting for the number of strategies compared. Treat it with caution: "
+            f"draws are independent, so this is expected to fade."
+        )
+
+    table = scored[['strategy', 'avg_number_score', 'avg_bonus_score', 'avg_score', 'edge',
+                    'win_rate', 'p_adjusted', 'verdict']].rename(columns={
+        'strategy': 'Strategy', 'avg_number_score': 'Nums /5', 'avg_bonus_score': bonus_label,
+        'avg_score': 'Total', 'edge': 'Gap to chance', 'win_rate': 'Win %',
+        'p_adjusted': 'p (adjusted)', 'verdict': 'Verdict'})
+    st.dataframe(
+        table.style.format({'Nums /5': '{:.3f}', bonus_label: '{:.3f}', 'Total': '{:.3f}',
+                            'Gap to chance': '{:+.3f}', 'Win %': '{:.1f}',
+                            'p (adjusted)': '{:.2f}'}, na_rep='-'),
+        use_container_width=True, hide_index=True)
+    st.caption(
+        f"Chance gives {reference['expected_number_score']:.3f} numbers and "
+        f"{reference['expected_bonus_score']:.3f} {bonus_label.lower()} per grid "
+        f"(total {reference['expected_score']:.3f}), and wins a prize "
+        f"{reference['expected_win_rate']:.1f}% of the time. Walk-forward: each strategy only sees "
+        f"the draws before the one it is scored on. p (adjusted) below 0.05 would mean a real "
+        f"difference from chance, but about one backtest in twenty raises such a flag by luck alone. "
+        f"'{RANDOM_BASELINE}' is a control playing random grids."
+    )
+
+    if not compact:
+        fig = px.bar(scored, x='strategy', y='edge', height=320,
+                     labels={'strategy': 'Strategy', 'edge': 'Gap to chance (matches per grid)'})
+        fig.add_hline(y=0, line_dash='dash', annotation_text='chance')
+        st.plotly_chart(fig, use_container_width=True)
+
+    show_failures()
 
 
 def main():
@@ -832,15 +895,15 @@ def main():
                     # Display performance analysis
                     with st.expander("📊 Strategy Performance Analysis", expanded=True):
                         st.markdown("""
-                        **Dynamic Performance Metrics**: Click below to run comprehensive backtesting
-                        against your actual historical data (30% test set, configurable predictions per strategy).
+                        **Walk-forward backtest**: each strategy is scored on the latest draws using only
+                        the draws that came before, then compared with what pure chance gives.
                         """)
 
                         # Mini backtest configuration
                         col1, col2 = st.columns([3, 2])
                         with col1:
                             num_preds_mini = st.number_input(
-                                "Predictions per strategy",
+                                "Grids per draw",
                                 min_value=5,
                                 max_value=30,
                                 value=15,
@@ -857,43 +920,15 @@ def main():
 
                         # Run mini backtest for recommendations
                         if run_mini_backtest or 'loto_mini_backtest_results' in st.session_state:
-                            with st.spinner("Running quick backtest for recommendations..."):
-                                try:
-                                    mini_results = run_comprehensive_backtest("french_loto", num_preds_mini)
-
-                                    if mini_results is not None and len(mini_results) > 0:
-                                        st.session_state.loto_mini_backtest_results = mini_results
-
-                                        # Display top 4 strategies
-                                        st.markdown("**Best Performing Strategies:**")
-                                        top_4 = mini_results.head(4)
-                                        medals = ['🥇', '🥈', '🥉', '⭐']
-                                        for idx, (_, row) in enumerate(top_4.iterrows()):
-                                            num_score = row.get('avg_number_score', row['avg_score'])
-                                            bonus_rate = row.get('bonus_match_rate', 0)
-                                            st.markdown(f"{medals[idx]} **{row['strategy']}**: "
-                                                      f"Nums: {num_score:.2f}/5 | Lucky: {bonus_rate:.1f}% | "
-                                                      f"Win: {row['win_rate']:.2f}%")
-
-                                        st.markdown("\n**Recommendations:**")
-                                        best = top_4.iloc[0]
-                                        st.markdown(f"- ✅ **{best['strategy']}** is optimal for maximizing "
-                                                  f"both your match rate and potential payouts")
-                                        if len(top_4) > 1:
-                                            second = top_4.iloc[1]
-                                            st.markdown(f"- ✅ **{second['strategy']}** gives excellent "
-                                                      f"win rate ({second['win_rate']:.2f}%)")
-                                        st.markdown("- ✅ For consistent performance, consider a **blend of the top strategies**")
-
-                                        st.caption(f"*Analysis based on {num_preds_mini} predictions per strategy "
-                                                 f"against historical test set. Win rate = 3+ matches (prize threshold).*")
-                                    else:
-                                        st.error("Backtest failed. Please check your data.")
-
-                                except Exception as e:
-                                    st.error(f"Error running backtest: {str(e)}")
+                            with st.spinner("Running walk-forward backtest... This may take a minute..."):
+                                mini_results = run_comprehensive_backtest("french_loto", num_preds_mini)
+                            if mini_results is not None and len(mini_results) > 0:
+                                st.session_state.loto_mini_backtest_results = mini_results
+                                render_backtest_results(mini_results, "Lucky", compact=True)
+                            else:
+                                st.error("Backtest failed. Please check your data.")
                         else:
-                            st.info("👆 Click 'Run Quick Backtest' to see which strategies perform best on your data.")
+                            st.info("👆 Click 'Run Quick Backtest' to compare the strategies with chance on your data.")
                     
                     # Quick Generate Section
                     st.subheader("🚀 Quick Generate Optimal Combinations")
@@ -2496,15 +2531,15 @@ def main():
             st.subheader("French Loto Strategy Performance")
 
             st.markdown("""
-            **Dynamic Backtesting**: Performance metrics are calculated from your actual database data.
-            Click the button below to run a comprehensive backtest (cached for 1 hour).
+            **Walk-forward backtest**: each strategy is scored on the latest draws using only the draws
+            that came before, then compared with what pure chance gives (cached for 1 hour).
             """)
 
             # Backtest configuration
             col1, col2, col3 = st.columns([2, 2, 1])
             with col1:
                 num_preds = st.number_input(
-                    "Predictions per strategy",
+                    "Grids per draw",
                     min_value=5,
                     max_value=50,
                     value=20,
@@ -2523,89 +2558,15 @@ def main():
 
             # Run backtest
             if run_backtest_btn or 'loto_backtest_results' in st.session_state:
-                with st.spinner("Running comprehensive backtest... This may take a minute..."):
-                    try:
-                        backtest_results = run_comprehensive_backtest("french_loto", num_preds)
-
-                        if backtest_results is not None and len(backtest_results) > 0:
-                            st.session_state.loto_backtest_results = backtest_results
-
-                            # Display performance metrics
-                            col1, col2 = st.columns(2)
-
-                            with col1:
-                                st.markdown("### Best Performing Strategies")
-
-                                # Show top 4 strategies
-                                top_strategies = backtest_results.head(4)
-                                for idx, row in top_strategies.iterrows():
-                                    num_score = row.get('avg_number_score', row['avg_score'])
-                                    bonus_rate = row.get('bonus_match_rate', 0)
-                                    st.markdown(f"**{idx+1}. {row['strategy']}**: "
-                                              f"Nums: {num_score:.2f}/5 | Lucky: {bonus_rate:.1f}% | "
-                                              f"Win: {row['win_rate']:.2f}%")
-
-                                st.markdown("### Recommendations")
-                                if len(top_strategies) > 0:
-                                    best = top_strategies.iloc[0]
-                                    st.markdown(f"- ✅ **{best['strategy']}** is optimal (avg score: {best['avg_score']:.2f})")
-
-                                    if len(top_strategies) > 1:
-                                        second = top_strategies.iloc[1]
-                                        st.markdown(f"- ✅ **{second['strategy']}** is also excellent (win rate: {second['win_rate']:.2f}%)")
-
-                                st.markdown("- ✅ For consistent performance, use a mix of top-ranked strategies")
-
-                            with col2:
-                                # Bar chart of average scores
-                                st.write("Average Score by Strategy (out of 6)")
-                                fig1 = px.bar(backtest_results, x='strategy', y='avg_score',
-                                            color='avg_score',
-                                            color_continuous_scale='Viridis', height=300)
-                                fig1.update_layout(xaxis_title="Strategy", yaxis_title="Average Score")
-                                st.plotly_chart(fig1, use_container_width=True)
-
-                                # Bar chart of win rates
-                                st.write("Win Rate by Strategy (%)")
-                                fig2 = px.bar(backtest_results, x='strategy', y='win_rate',
-                                            color='win_rate',
-                                            color_continuous_scale='Viridis', height=300)
-                                fig2.update_layout(xaxis_title="Strategy", yaxis_title="Win Rate (%)")
-                                st.plotly_chart(fig2, use_container_width=True)
-
-                            # Show detailed table
-                            with st.expander("📊 Detailed Results Table"):
-                                # Select columns including separate number/lucky scores
-                                display_cols = ['strategy', 'avg_number_score', 'bonus_match_rate', 'avg_score', 'win_rate', 'max_score']
-                                available_cols = [col for col in display_cols if col in backtest_results.columns]
-                                display_df = backtest_results[available_cols].copy()
-                                # Rename for clarity
-                                rename_map = {'avg_number_score': 'Nums /5', 'bonus_match_rate': 'Lucky %', 
-                                             'avg_score': 'Total /6', 'win_rate': 'Win %', 'max_score': 'Max'}
-                                display_df = display_df.rename(columns={k: v for k, v in rename_map.items() if k in display_df.columns})
-                                st.dataframe(display_df, use_container_width=True)
-
-                            st.info(f"**Analysis Details**: Backtested {len(backtest_results)} strategies using "
-                                  f"{num_preds} predictions each against historical data (30% test set). "
-                                  f"Win rate = predictions with 3+ matches (prize threshold).")
-
-                            # Show any errors that occurred
-                            if 'error' in backtest_results.columns:
-                                failed_strategies = backtest_results[backtest_results['error'].notna()]
-                                if len(failed_strategies) > 0:
-                                    with st.expander(f"⚠️ {len(failed_strategies)} Strategy Errors", expanded=False):
-                                        for _, row in failed_strategies.iterrows():
-                                            st.error(f"**{row['strategy']}**: {row['error']}")
-
-                        else:
-                            st.error("Backtest failed. Please check database connection and ensure you have sufficient historical data.")
-
-                    except Exception as e:
-                        st.error(f"Error running backtest: {str(e)}")
-                        import traceback
-                        st.error(f"Traceback: {traceback.format_exc()}")
+                with st.spinner("Running walk-forward backtest... This may take a minute..."):
+                    backtest_results = run_comprehensive_backtest("french_loto", num_preds)
+                if backtest_results is not None and len(backtest_results) > 0:
+                    st.session_state.loto_backtest_results = backtest_results
+                    render_backtest_results(backtest_results, "Lucky")
+                else:
+                    st.error("Backtest failed. Please check database connection and ensure you have sufficient historical data.")
             else:
-                st.info("👆 Click 'Run Backtest' to generate fresh performance metrics from your database data.")
+                st.info("👆 Click 'Run Backtest' to compare the strategies with chance on your database data.")
             
             # Separate Lucky Number Strategies Section
             st.divider()
@@ -2702,15 +2663,15 @@ def main():
             st.subheader("Euromillions Strategy Performance (Main Numbers)")
 
             st.markdown("""
-            **Dynamic Backtesting**: Performance metrics are calculated from your actual database data.
-            Click the button below to run a comprehensive backtest (cached for 1 hour).
+            **Walk-forward backtest**: each strategy is scored on the latest draws using only the draws
+            that came before, then compared with what pure chance gives (cached for 1 hour).
             """)
 
             # Backtest configuration
             col1, col2, col3 = st.columns([2, 2, 1])
             with col1:
                 num_preds_euro = st.number_input(
-                    "Predictions per strategy",
+                    "Grids per draw",
                     min_value=5,
                     max_value=50,
                     value=20,
@@ -2729,89 +2690,15 @@ def main():
 
             # Run backtest
             if run_backtest_euro_btn or 'euro_backtest_results' in st.session_state:
-                with st.spinner("Running comprehensive backtest... This may take a minute..."):
-                    try:
-                        backtest_results_euro = run_comprehensive_backtest("euromillions", num_preds_euro)
-
-                        if backtest_results_euro is not None and len(backtest_results_euro) > 0:
-                            st.session_state.euro_backtest_results = backtest_results_euro
-
-                            # Display performance metrics
-                            col1, col2 = st.columns(2)
-
-                            with col1:
-                                st.markdown("### Best Performing Strategies")
-
-                                # Show top 4 strategies
-                                top_strategies = backtest_results_euro.head(4)
-                                for idx, row in top_strategies.iterrows():
-                                    num_score = row.get('avg_number_score', row['avg_score'])
-                                    bonus_rate = row.get('bonus_match_rate', 0)
-                                    st.markdown(f"**{idx+1}. {row['strategy']}**: "
-                                              f"Nums: {num_score:.2f}/5 | Stars: {bonus_rate:.1f}% | "
-                                              f"Win: {row['win_rate']:.2f}%")
-
-                                st.markdown("### Recommendations")
-                                if len(top_strategies) > 0:
-                                    best = top_strategies.iloc[0]
-                                    st.markdown(f"- ✅ **{best['strategy']}** is optimal (avg score: {best['avg_score']:.2f})")
-
-                                    if len(top_strategies) > 1:
-                                        second = top_strategies.iloc[1]
-                                        st.markdown(f"- ✅ **{second['strategy']}** is also excellent (win rate: {second['win_rate']:.2f}%)")
-
-                                st.markdown("- ✅ For consistent performance, use a mix of top-ranked strategies")
-
-                            with col2:
-                                # Bar chart of average scores
-                                st.write("Average Score by Strategy (out of 12)")
-                                fig1 = px.bar(backtest_results_euro, x='strategy', y='avg_score',
-                                            color='avg_score',
-                                            color_continuous_scale='Viridis', height=300)
-                                fig1.update_layout(xaxis_title="Strategy", yaxis_title="Average Score")
-                                st.plotly_chart(fig1, use_container_width=True)
-
-                                # Bar chart of win rates
-                                st.write("Win Rate by Strategy (%)")
-                                fig2 = px.bar(backtest_results_euro, x='strategy', y='win_rate',
-                                            color='win_rate',
-                                            color_continuous_scale='Viridis', height=300)
-                                fig2.update_layout(xaxis_title="Strategy", yaxis_title="Win Rate (%)")
-                                st.plotly_chart(fig2, use_container_width=True)
-
-                            # Show detailed table
-                            with st.expander("📊 Detailed Results Table"):
-                                # Select columns including separate number/star scores
-                                display_cols = ['strategy', 'avg_number_score', 'bonus_match_rate', 'avg_score', 'win_rate', 'max_score']
-                                available_cols = [col for col in display_cols if col in backtest_results_euro.columns]
-                                display_df = backtest_results_euro[available_cols].copy()
-                                # Rename for clarity
-                                rename_map = {'avg_number_score': 'Nums /5', 'bonus_match_rate': 'Stars %', 
-                                             'avg_score': 'Total /7', 'win_rate': 'Win %', 'max_score': 'Max'}
-                                display_df = display_df.rename(columns={k: v for k, v in rename_map.items() if k in display_df.columns})
-                                st.dataframe(display_df, use_container_width=True)
-
-                            st.info(f"**Analysis Details**: Backtested {len(backtest_results_euro)} strategies using "
-                                  f"{num_preds_euro} predictions each against historical data (30% test set). "
-                                  f"Win rate = predictions with 2+ matches (prize threshold).")
-
-                            # Show any errors that occurred
-                            if 'error' in backtest_results_euro.columns:
-                                failed_strategies = backtest_results_euro[backtest_results_euro['error'].notna()]
-                                if len(failed_strategies) > 0:
-                                    with st.expander(f"⚠️ {len(failed_strategies)} Strategy Errors", expanded=False):
-                                        for _, row in failed_strategies.iterrows():
-                                            st.error(f"**{row['strategy']}**: {row['error']}")
-
-                        else:
-                            st.error("Backtest failed. Please check database connection and ensure you have sufficient historical data.")
-
-                    except Exception as e:
-                        st.error(f"Error running backtest: {str(e)}")
-                        import traceback
-                        st.error(f"Traceback: {traceback.format_exc()}")
+                with st.spinner("Running walk-forward backtest... This may take a minute..."):
+                    backtest_results = run_comprehensive_backtest("euromillions", num_preds_euro)
+                if backtest_results is not None and len(backtest_results) > 0:
+                    st.session_state.euro_backtest_results = backtest_results
+                    render_backtest_results(backtest_results, "Stars")
+                else:
+                    st.error("Backtest failed. Please check database connection and ensure you have sufficient historical data.")
             else:
-                st.info("👆 Click 'Run Backtest' to generate fresh performance metrics from your database data.")
+                st.info("👆 Click 'Run Backtest' to compare the strategies with chance on your database data.")
             
             # Separate Star Strategies Section
             st.divider()
