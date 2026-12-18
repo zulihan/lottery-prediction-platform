@@ -522,10 +522,7 @@ def main():
                     strategies = PredictionStrategies(euro_stats)
 
                     # Initialize ensemble strategies
-                    ensemble_strategies = EnsembleStrategies(
-                        base_strategies=strategies,
-                        historical_data=st.session_state.processed_data
-                    )
+                    ensemble_strategies = EnsembleStrategies(base_strategies=strategies)
                 except Exception as e:
                     st.error(f"Error initializing prediction strategies: {str(e)}")
                     strategies = None
@@ -606,24 +603,17 @@ def main():
                         )
                     
                     elif base_strategy_type == "Markov Chain Model":
-                        balanced = st.slider(
-                            "Balance Factor",
-                            0.0, 1.0, 0.7,
-                            help="Balance between pattern prediction and randomness"
+                        lag = st.slider(
+                            "Lag Parameter",
+                            1, 10, 1,
+                            help="Lag for Markov chain transitions"
                         )
                     
                     elif base_strategy_type == "Time Series Analysis":
-                        lag = st.slider(
-                            "Lag Parameter",
-                            1, 10, 3,
-                            help="Lag for time series forecasting"
-                        )
-                    
-                    elif base_strategy_type == "Anti-Cognitive Bias":
                         window_size = st.slider(
-                            "Analysis Window",
+                            "Window Size",
                             5, 30, 10,
-                            help="Window size for analyzing cognitive biases"
+                            help="Window size for time series analysis"
                         )
 
                     elif base_strategy_type == "Fibonacci-Filtered Hybrid":
@@ -714,21 +704,20 @@ def main():
                                     )
                                 
                                 elif base_strategy_type == "Markov Chain Model":
-                                    combinations = strategies.markov_chain_strategy(
+                                    combinations = strategies.markov_strategy(
                                         num_combinations=num_combinations,
-                                        balanced=balanced
+                                        lag=lag
                                     )
                                 
                                 elif base_strategy_type == "Time Series Analysis":
                                     combinations = strategies.time_series_strategy(
                                         num_combinations=num_combinations,
-                                        lag=lag
+                                        window_size=window_size
                                     )
                                 
                                 elif base_strategy_type == "Anti-Cognitive Bias":
                                     combinations = strategies.cognitive_bias_strategy(
-                                        num_combinations=num_combinations,
-                                        window_size=window_size
+                                        num_combinations=num_combinations
                                     )
 
                                 elif base_strategy_type == "Mixed Strategy":
