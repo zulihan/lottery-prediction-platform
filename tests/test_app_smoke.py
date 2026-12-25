@@ -6,13 +6,16 @@ Runs the real app headlessly against the database the app is configured for.
 Nothing that saves is clicked.
 """
 
+from datetime import date
+
 import pytest
+from sqlalchemy import text
 from streamlit.testing.v1 import AppTest
 
 GAMES = {"Euromillions", "French Loto"}
 TABS = [
-    "Data Overview", "Statistics", "Strategy Generation", "Results Analysis", "Visualizations",
-    "Failure Analysis", "Add Latest Draw", "Strategy Performance",
+    "Data Overview", "Statistics", "Strategy Generation", "My Grids", "Results Analysis",
+    "Visualizations", "Failure Analysis", "Add Latest Draw", "Strategy Performance",
 ]
 
 
@@ -79,3 +82,74 @@ class TestAppSmoke:
         next(b for b in app.button if b.key == "loto_quick_generate").click()
         app.run()
         assert problems(app) == []
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+class TestMyGrids:
+    """The My Grids tab against a temporary database (the other tabs keep the real one)."""
+
+    @pytest.fixture
+    def grids_db(self, monkeypatch, tmp_path):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from src.core.database import Base, DrawPrize, FrenchLotoDrawing
+        from src.ui import my_grids
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'grids.db'}")
+        Base.metadata.create_all(engine)
+        make_session = sessionmaker(bind=engine)
+        session = make_session()
+        session.add(FrenchLotoDrawing(date=date(2026, 12, 16), draw_num=1,
+                                      n1=33, n2=22, n3=3, n4=35, n5=37, lucky=6))
+        session.add(DrawPrize(game="french_loto", draw_date=date(2026, 12, 16), rank=6, amount=23.40))
+        session.commit()
+        session.close()
+        monkeypatch.setattr(my_grids, "get_session", make_session)
+        return make_session
+
+    def fill_and_submit(self, app, numbers, lucky):
+        from src.ui.my_grids import NO_PREDICTION
+
+        suffix = f"french_loto_{NO_PREDICTION}"
+        next(d for d in app.date_input if d.key == "my_grids_date_french_loto").set_value(date(2026, 12, 16))
+        next(m for m in app.multiselect if m.key == f"my_grids_numbers_{suffix}").set_value(numbers)
+        next(m for m in app.multiselect if m.key == f"my_grids_bonus_{suffix}").set_value(lucky)
+        next(b for b in app.button if b.label == "Add played grid").click()
+        app.run()
+
+    def open_tab(self):
+        app = start_app(load_data=False)
+        next(r for r in app.radio if r.key == "my_grids_game").set_value("French Loto")
+        app.run()
+        return app
+
+    def test_recorded_grid_shows_its_result_and_can_be_removed(self, grids_db):
+        app = self.open_tab()
+        assert any("No grid recorded yet" in i.value for i in app.info)
+
+        self.fill_and_submit(app, [33, 22, 3, 1, 2], [1])  # 3 numbers, no lucky: rank 6
+
+        assert problems(app) == []
+        table = next(d.value for d in app.dataframe if "Result" in d.value.columns)
+        assert table[["Result", "Matches", "Gain (€)"]].values.tolist() == [["Rank 6", "3 + 0", 23.40]]
+        metrics = {m.label: m.value for m in app.metric}
+        assert metrics["Staked"] == "2.20 €"
+        assert metrics["Won"] == "23.40 €"
+        assert metrics["Net result"] == "+21.20 €"
+
+        next(b for b in app.button if b.key == "my_grids_remove").click()
+        app.run()
+        assert problems(app) == []
+        assert any("No grid recorded yet" in i.value for i in app.info)
+
+    def test_incomplete_grid_is_refused(self, grids_db):
+        app = self.open_tab()
+
+        self.fill_and_submit(app, [33, 22, 3], [1])
+
+        assert any("cannot be recorded" in e.value for e in app.error)
+        session = grids_db()
+        assert session.execute(text("SELECT COUNT(*) FROM played_grids")).scalar() == 0
+        session.close()

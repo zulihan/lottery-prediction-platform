@@ -7,7 +7,7 @@ validation must know which rules applied on a given draw date.
 
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 EUROMILLIONS = "euromillions"
 FRENCH_LOTO = "french_loto"
@@ -62,6 +62,29 @@ def rules_for(game: str, day: date) -> Optional[RulePeriod]:
         if period.contains(day):
             return period
     return None
+
+
+def check_numbers(game: str, day: date, numbers: Sequence[int], bonus: Sequence[int]) -> Optional[str]:
+    """Return why a grid or draw breaks the rules in force on a date, or None."""
+    rules = rules_for(game, day)
+    if rules is None or not rules.current_formula:
+        return "no current-formula rules on this date"
+    for label, values, count, maximum in (
+        ("numbers", numbers, rules.main_count, rules.main_max),
+        ("bonus", bonus, rules.bonus_count, rules.bonus_max),
+    ):
+        if len(values) != count:
+            return f"{label}: expected {count} values, got {len(values)}"
+        if len(set(values)) != len(values):
+            return f"{label}: duplicate values {tuple(values)}"
+        if any(v < 1 or v > maximum for v in values):
+            return f"{label}: {tuple(values)} outside 1-{maximum}"
+    return None
+
+
+def next_draw_date(game: str, today: date) -> date:
+    """First regular draw date on or after a given day."""
+    return expected_draw_dates(game, today, today + timedelta(days=14))[0]
 
 
 def current_formula_start(game: str) -> date:

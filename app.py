@@ -9,6 +9,7 @@ from src.ui import (
     add_draw,
     data_overview,
     failure_analysis,
+    my_grids,
     results_analysis,
     sidebar,
     statistics,
@@ -57,6 +58,7 @@ def main():
         "Data Overview",
         "Statistics",
         "Strategy Generation",
+        "My Grids",
         "Results Analysis",
         "Visualizations",
         "Failure Analysis",  # NEW
@@ -71,14 +73,16 @@ def main():
     with tabs[2]:
         strategy_generation.render()
     with tabs[3]:
-        results_analysis.render()
+        my_grids.render()
     with tabs[4]:
-        visualizations.render()
+        results_analysis.render()
     with tabs[5]:
-        failure_analysis.render()
+        visualizations.render()
     with tabs[6]:
-        add_draw.render()
+        failure_analysis.render()
     with tabs[7]:
+        add_draw.render()
+    with tabs[8]:
         strategy_performance.render()
 
 

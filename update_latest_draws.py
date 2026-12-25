@@ -23,8 +23,9 @@ GAMES = {EUROMILLIONS: "Euromillions", FRENCH_LOTO: "French Loto"}
 
 def _log_report(label: str, report: ImportReport) -> None:
     logger.info(
-        "%s: %d new, %d corrected, %d normalized, %d unchanged",
+        "%s: %d new, %d corrected, %d normalized, %d unchanged, %d prize rows updated",
         label, report.inserted, len(report.corrected), report.normalized, report.unchanged,
+        report.prizes,
     )
     for day, old, new in report.corrected:
         logger.warning("%s %s corrected: %s -> %s", label, day, old, new)
