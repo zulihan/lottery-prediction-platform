@@ -43,8 +43,26 @@ psql -U postgres -d lottery_prediction -f db_dump/french_loto_drawings.sql
 export DATABASE_URL="postgresql://postgres:password@localhost:5432/lottery_prediction"
 ```
 
+### Updating Draws
+```bash
+# Import the latest official draws from the FDJ archives (idempotent)
+python update_latest_draws.py
+
+# Re-read the whole published history (fills gaps, fixes wrong rows)
+python update_latest_draws.py --full
+
+# Only report missing draws, no download
+python update_latest_draws.py --check
+```
+
 ### Testing
-Note: Formal test infrastructure is planned for Phase 8. Current validation is through backtesting scripts.
+```bash
+# Unit tests, import tests, backtest tests and a headless smoke test of the app
+python -m pytest
+
+# Walk-forward backtest of the strategies against chance
+python -m src.utils.backtesting --game euromillions --test-draws 300
+```
 
 ## Architecture
 
@@ -53,10 +71,25 @@ Note: Formal test infrastructure is planned for Phase 8. Current validation is t
 ### Project Structure (Post-Refactoring)
 ```
 lottery-prediction-platform/
-├── app.py                          # Main Streamlit application
+├── app.py                          # Streamlit entry point (page config, tabs)
+├── update_latest_draws.py          # CLI: import draws from the FDJ archives
+├── lottery_predictions.db          # SQLite database (tracked, used by default)
 ├── src/
+│   ├── ui/                         # One module per tab, each exposes render()
+│   │   ├── sidebar.py             # Data loading and FDJ update
+│   │   ├── backtest_view.py       # Cached backtest run and shared rendering
+│   │   ├── my_grids.py            # Played grids, results and winnings
+│   │   ├── strategy_lab.py        # Combine strategies and test them against chance
+│   │   ├── popularity.py          # Popular numbers, payout check, grids few players share
+│   │   └── ...                    # data_overview, statistics, strategy_generation, ...
 │   ├── core/                       # Core production code
-│   │   ├── database.py            # PostgreSQL models & connection
+│   │   ├── database.py            # SQLAlchemy models & connection
+│   │   ├── game_rules.py          # Rule periods and draw calendar per game
+│   │   ├── prizes.py              # Prize ranks per game, default stakes
+│   │   ├── strategy_registry.py   # Single list of the strategies of both games
+│   │   ├── strategy_lab.py        # Combined strategies, overlap between strategies
+│   │   ├── popularity.py          # Number popularity from winners per rank, least-shared grids
+│   │   ├── played_grids.py        # Played grids and their results (computed, never stored)
 │   │   ├── models.py              # ML models (Bayesian, Markov, TimeSeries)
 │   │   ├── statistics.py          # Euromillions statistics
 │   │   ├── strategies.py          # 15+ prediction strategies
@@ -64,6 +97,8 @@ lottery-prediction-platform/
 │   │   ├── french_loto_statistics.py
 │   │   └── fibonacci_strategy.py
 │   └── utils/                      # Shared utilities
+│       ├── fdj_import.py          # Download, validate and upsert official draws
+│       ├── backtesting.py         # Walk-forward backtest against chance
 │       ├── combination_analysis.py
 │       └── strategy_recommendation.py
 ├── archive/                        # Archived development files (139 files)
@@ -73,7 +108,7 @@ lottery-prediction-platform/
 │   ├── STATISTICS_API.md          # Statistics class reference
 │   ├── REFACTORING_HISTORY.md     # Refactoring log
 │   └── EXTRACTED_CODE.md          # Code preserved from variants
-└── tests/                          # Test suite (future)
+└── tests/                          # pytest suite (strategies, import, backtest, app smoke test)
 ```
 
 ### Application Stack
@@ -94,6 +129,9 @@ Key tables:
 - `french_loto_drawings`: Historical results (n1-n5, lucky, date, draw_num, prize/winner data)
 - `generated_combinations`: User-generated predictions with strategy metadata
 - `french_loto_predictions`: French Loto specific predictions
+- `draw_prizes`: Official amount and winners per prize rank (game, draw_date, rank), filled by the FDJ import
+- `played_grids`: Grids actually played, both games (numbers and bonus as JSON, stake)
+- `custom_strategies`: Combined strategies saved from the Strategy Lab (recipe as JSON)
 
 ### Strategy Engine Architecture
 
@@ -176,6 +214,19 @@ Streamlit UI (interactive visualization)
 - `attached_assets/`: Images and assets
 
 ## Development Notes
+
+### Strategy Registry
+`src/core/strategy_registry.py` is the single list of strategies read by the backtest and the Strategy Lab.
+A strategy registered there (or saved from the lab) is backtested against chance with the others.
+Declare it in that module, or in a module it imports, so that it is registered at startup:
+```python
+from src.core.strategy_registry import strategy
+
+@strategy("My Strategy")  # both games by default
+def my_strategy(training, count, rules):  # training: draws, most recent first
+    return [(numbers, bonus), ...]
+```
+The Strategy Generation tab still has its own hard-coded list of strategies.
 
 ### When Adding New Strategies
 1. Add method to `PredictionStrategies` class following naming convention: `strategy_name_strategy()`
