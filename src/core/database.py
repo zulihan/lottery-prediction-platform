@@ -451,6 +451,69 @@ class FrenchLotoPlayedCombination(Base):
             'result': self.result
         }
 
+class DrawPrize(Base):
+    """Amount paid per prize rank for a draw, as published by FDJ"""
+    __tablename__ = 'draw_prizes'
+    __table_args__ = (UniqueConstraint('game', 'draw_date', 'rank', name='unique_draw_prize'),)
+
+    id = Column(Integer, primary_key=True)
+    game = Column(String(20), nullable=False)  # "euromillions" or "french_loto"
+    draw_date = Column(Date, nullable=False)
+    rank = Column(Integer, nullable=False)
+    winners = Column(Integer)
+    amount = Column(Float)  # Amount per winning grid, in euros
+
+    def __repr__(self):
+        return f"<DrawPrize(game='{self.game}', draw_date='{self.draw_date}', rank={self.rank}, amount={self.amount})>"
+
+
+class PlayedGrid(Base):
+    """A grid actually played by the user for a given draw, for either game"""
+    __tablename__ = 'played_grids'
+
+    id = Column(Integer, primary_key=True)
+    game = Column(String(20), nullable=False)  # "euromillions" or "french_loto"
+    draw_date = Column(Date, nullable=False)
+    numbers = Column(String(50), nullable=False)  # Stored as JSON string
+    bonus = Column(String(20), nullable=False)    # Stars or lucky number, stored as JSON string
+    strategy = Column(String(100))
+    stake = Column(Float, nullable=False)
+    notes = Column(String(500))
+    created_at = Column(Date)
+
+    def __repr__(self):
+        return f"<PlayedGrid(id={self.id}, game='{self.game}', draw_date='{self.draw_date}', numbers={self.numbers}, bonus={self.bonus})>"
+
+    def to_dict(self):
+        """Convert played grid to dictionary format"""
+        return {
+            'id': self.id,
+            'game': self.game,
+            'draw_date': self.draw_date,
+            'numbers': json.loads(self.numbers),
+            'bonus': json.loads(self.bonus),
+            'strategy': self.strategy,
+            'stake': self.stake,
+            'notes': self.notes,
+            'created_at': self.created_at,
+        }
+
+
+class CustomStrategy(Base):
+    """A combined strategy saved from the strategy lab"""
+    __tablename__ = 'custom_strategies'
+    __table_args__ = (UniqueConstraint('game', 'name', name='unique_custom_strategy'),)
+
+    id = Column(Integer, primary_key=True)
+    game = Column(String(20), nullable=False)  # "euromillions" or "french_loto"
+    name = Column(String(100), nullable=False)
+    definition = Column(String(2000), nullable=False)  # Recipe of the combination, stored as JSON string
+    created_at = Column(Date)
+
+    def __repr__(self):
+        return f"<CustomStrategy(game='{self.game}', name='{self.name}')>"
+
+
 def init_db():
     """Initialize the database by creating all tables if they don't exist"""
     global DB_AVAILABLE

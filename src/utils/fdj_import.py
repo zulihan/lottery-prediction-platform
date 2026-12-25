@@ -24,10 +24,11 @@ import requests
 from src.core.game_rules import (
     EUROMILLIONS,
     FRENCH_LOTO,
+    check_numbers,
     current_formula_start,
     expected_draw_dates,
-    rules_for,
 )
+from src.core.prizes import PRIZE_TABLES
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,12 @@ _BONUS_CSV_COLUMNS = {
     FRENCH_LOTO: ["numero_chance"],
 }
 _MAIN_COLUMNS = ["n1", "n2", "n3", "n4", "n5"]
+# game -> (winners column, amount column) for a rank
+_PRIZE_CSV_COLUMNS = {
+    EUROMILLIONS: ("nombre_de_gagnant_au_rang{rank}_Euro_Millions_en_europe",
+                   "rapport_du_rang{rank}_Euro_Millions"),
+    FRENCH_LOTO: ("nombre_de_gagnant_au_rang{rank}", "rapport_du_rang{rank}"),
+}
 
 
 @dataclass(frozen=True)
@@ -98,12 +105,22 @@ class Draw:
     bonus: Tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class Prize:
+    game: str
+    day: date
+    rank: int
+    winners: Optional[int]
+    amount: float  # per winning grid, in euros
+
+
 @dataclass
 class ImportReport:
     inserted: int = 0
     corrected: List[Tuple[date, tuple, tuple]] = field(default_factory=list)  # (day, old, new)
     normalized: int = 0  # same draw, only ball order or day name differed
     unchanged: int = 0
+    prizes: int = 0  # prize rows added or changed
     errors: List[str] = field(default_factory=list)
 
     def merge(self, other: "ImportReport") -> None:
@@ -111,6 +128,7 @@ class ImportReport:
         self.corrected.extend(other.corrected)
         self.normalized += other.normalized
         self.unchanged += other.unchanged
+        self.prizes += other.prizes
         self.errors.extend(other.errors)
 
 
@@ -136,20 +154,7 @@ def parse_date(raw: str) -> date:
 
 def validate_draw(draw: Draw) -> Optional[str]:
     """Return why a draw breaks the rules in force on its date, or None."""
-    rules = rules_for(draw.game, draw.day)
-    if rules is None or not rules.current_formula:
-        return "no current-formula rules on this date"
-    for label, values, count, maximum in (
-        ("numbers", draw.numbers, rules.main_count, rules.main_max),
-        ("bonus", draw.bonus, rules.bonus_count, rules.bonus_max),
-    ):
-        if len(values) != count:
-            return f"{label}: expected {count} values, got {len(values)}"
-        if len(set(values)) != len(values):
-            return f"{label}: duplicate values {values}"
-        if any(v < 1 or v > maximum for v in values):
-            return f"{label}: {values} outside 1-{maximum}"
-    return None
+    return check_numbers(draw.game, draw.day, draw.numbers, draw.bonus)
 
 
 def parse_draws(text: str, game: str) -> Tuple[List[Draw], List[str]]:
@@ -181,6 +186,47 @@ def parse_draws(text: str, game: str) -> Tuple[List[Draw], List[str]]:
             continue
         draws.append(draw)
     return draws, errors
+
+
+def _amount(raw: Optional[str]) -> float:
+    return float((raw or "").strip().replace(" ", "").replace(",", "."))
+
+
+def parse_prizes(text: str, game: str) -> Tuple[List[Prize], List[str]]:
+    """Parse the amount paid per rank for the draws under the current prize table.
+
+    Archives of older formulas have another rank layout and give nothing.
+    """
+    table = PRIZE_TABLES[game]
+    winners_column, amount_column = _PRIZE_CSV_COLUMNS[game]
+    reader = csv.DictReader(io.StringIO(text), delimiter=";")
+    fields = reader.fieldnames or []
+    ranks = range(1, table.rank_count + 1)
+    if (any(amount_column.format(rank=r) not in fields for r in ranks)
+            or amount_column.format(rank=table.rank_count + 1) in fields):
+        return [], []
+
+    prizes, errors = [], []
+    for line, row in enumerate(reader, start=2):
+        raw_date = (row.get("date_de_tirage") or "").strip()
+        if not raw_date:
+            continue
+        try:
+            day = parse_date(raw_date)
+            if day < table.start:
+                continue
+            row_prizes = []
+            for rank in ranks:
+                raw_winners = (row.get(winners_column.format(rank=rank)) or "").strip()
+                row_prizes.append(Prize(
+                    game=game, day=day, rank=rank,
+                    winners=int(raw_winners) if raw_winners else None,
+                    amount=_amount(row[amount_column.format(rank=rank)]),
+                ))
+            prizes.extend(row_prizes)  # all the ranks of a draw, or none
+        except (ValueError, TypeError) as exc:
+            errors.append(f"line {line}: prizes: {exc}")
+    return prizes, errors
 
 
 def read_csv_from_zip(content: bytes) -> str:
@@ -263,6 +309,27 @@ def upsert_draws(conn: sqlite3.Connection, draws: Iterable[Draw]) -> ImportRepor
     return report
 
 
+def upsert_prizes(conn: sqlite3.Connection, prizes: Iterable[Prize]) -> int:
+    """Store prize amounts. Returns the number of rows added or changed."""
+    from sqlalchemy.dialects import sqlite as sqlite_dialect
+    from sqlalchemy.schema import CreateTable
+
+    from src.core.database import DrawPrize  # single definition of the table
+
+    conn.execute(str(CreateTable(DrawPrize.__table__, if_not_exists=True)
+                     .compile(dialect=sqlite_dialect.dialect())))
+    before = conn.total_changes
+    conn.executemany(
+        "INSERT INTO draw_prizes (game, draw_date, rank, winners, amount) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT (game, draw_date, rank) DO UPDATE SET "
+        "winners = excluded.winners, amount = excluded.amount "
+        "WHERE draw_prizes.winners IS NOT excluded.winners "
+        "OR draw_prizes.amount IS NOT excluded.amount",
+        [(p.game, p.day.isoformat(), p.rank, p.winners, p.amount) for p in prizes],
+    )
+    return conn.total_changes - before
+
+
 def import_archives(
     game: str,
     db_path: str,
@@ -276,12 +343,20 @@ def import_archives(
     """
     report = ImportReport()
     by_day: Dict[date, Draw] = {}
+    prizes_by_day: Dict[date, List[Prize]] = {}
     for archive in ARCHIVES[game]:
         if not (full or archive.live):
             continue
         logger.info("Reading %s", archive.name)
-        parsed, errors = parse_draws(read_csv_from_zip(fetch(archive)), game)
-        report.errors.extend(f"{archive.name}: {e}" for e in errors)
+        text = read_csv_from_zip(fetch(archive))
+        parsed, errors = parse_draws(text, game)
+        archive_prizes, prize_errors = parse_prizes(text, game)
+        # Same rule as the draws: the first archive listed wins for a date.
+        new_days = {p.day for p in archive_prizes} - set(prizes_by_day)
+        for prize in archive_prizes:
+            if prize.day in new_days:
+                prizes_by_day.setdefault(prize.day, []).append(prize)
+        report.errors.extend(f"{archive.name}: {e}" for e in errors + prize_errors)
         for draw in parsed:
             # One row per date in the schema: the first archive listed wins.
             known = by_day.setdefault(draw.day, draw)
@@ -297,6 +372,8 @@ def import_archives(
     try:
         with conn:  # commit on success, roll back on error
             report.merge(upsert_draws(conn, [by_day[day] for day in sorted(by_day)]))
+            report.prizes = upsert_prizes(
+                conn, [p for day in sorted(prizes_by_day) if day in by_day for p in prizes_by_day[day]])
     finally:
         conn.close()
     return report
