@@ -499,6 +499,21 @@ class PlayedGrid(Base):
         }
 
 
+class CustomStrategy(Base):
+    """A combined strategy saved from the strategy lab"""
+    __tablename__ = 'custom_strategies'
+    __table_args__ = (UniqueConstraint('game', 'name', name='unique_custom_strategy'),)
+
+    id = Column(Integer, primary_key=True)
+    game = Column(String(20), nullable=False)  # "euromillions" or "french_loto"
+    name = Column(String(100), nullable=False)
+    definition = Column(String(2000), nullable=False)  # Recipe of the combination, stored as JSON string
+    created_at = Column(Date)
+
+    def __repr__(self):
+        return f"<CustomStrategy(game='{self.game}', name='{self.name}')>"
+
+
 def init_db():
     """Initialize the database by creating all tables if they don't exist"""
     global DB_AVAILABLE

@@ -15,7 +15,7 @@ from streamlit.testing.v1 import AppTest
 GAMES = {"Euromillions", "French Loto"}
 TABS = [
     "Data Overview", "Statistics", "Strategy Generation", "My Grids", "Results Analysis",
-    "Visualizations", "Failure Analysis", "Add Latest Draw", "Strategy Performance",
+    "Visualizations", "Failure Analysis", "Add Latest Draw", "Strategy Performance", "Strategy Lab",
 ]
 
 
@@ -153,3 +153,80 @@ class TestMyGrids:
         session = grids_db()
         assert session.execute(text("SELECT COUNT(*) FROM played_grids")).scalar() == 0
         session.close()
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+class TestStrategyLab:
+    """The Strategy Lab tab: real draws (read only), saved strategies in a temporary database."""
+
+    NAMES = ["Frequency Analysis", "Mixed Strategy"]
+
+    @pytest.fixture
+    def lab_db(self, monkeypatch, tmp_path):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from src.core import strategy_registry
+        from src.core.database import Base
+        from src.ui import strategy_lab
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'lab.db'}")
+        Base.metadata.create_all(engine)
+        monkeypatch.setattr(strategy_lab, "get_session", sessionmaker(bind=engine))
+        saved = {game: dict(strategies) for game, strategies in strategy_registry._registry.items()}
+        yield
+        for game, strategies in saved.items():
+            strategy_registry._registry[game].clear()
+            strategy_registry._registry[game].update(strategies)
+
+    def open_tab(self):
+        app = start_app(load_data=False)
+        next(r for r in app.radio if r.key == "lab_game").set_value("French Loto")
+        app.run()
+        next(m for m in app.multiselect if m.key == "lab_components_french_loto").set_value(self.NAMES)
+        app.run()
+        return app
+
+    def click(self, app, key):
+        next(b for b in app.button if b.key == key).click()
+        app.run()
+        assert problems(app) == []
+
+    def test_overlap_generation_and_backtest(self, lab_db):
+        app = self.open_tab()
+
+        self.click(app, "lab_overlap_button_french_loto")
+        pairs = next(d.value for d in app.dataframe if "Times chance" in d.value.columns)
+        assert len(pairs) == 5
+
+        self.click(app, "lab_generate_french_loto")
+        grids = next(d.value for d in app.dataframe if "Lucky" in d.value.columns and "Numbers" in d.value.columns)
+        assert len(grids) == 5
+
+        self.click(app, "lab_backtest_button_french_loto")
+        results = next(d.value for d in app.dataframe if "Verdict" in d.value.columns)
+        assert set(results["Strategy"]) == {*self.NAMES, "Combination", "Random baseline"}
+
+    def test_saved_strategy_is_listed_registered_and_removable(self, lab_db):
+        from src.core import strategy_registry
+
+        app = self.open_tab()
+        next(t for t in app.text_input if t.key == "lab_name_french_loto").set_value("My blend")
+        self.click(app, "lab_save_french_loto")
+
+        saved = next(d.value for d in app.dataframe if "Recipe" in d.value.columns)
+        assert saved["Strategy"].tolist() == ["My blend"]
+        assert strategy_registry.get("french_loto", "My blend").kind == strategy_registry.COMBINED
+
+        self.click(app, "lab_remove_french_loto")
+        assert not any("Recipe" in d.value.columns for d in app.dataframe)
+        with pytest.raises(KeyError):
+            strategy_registry.get("french_loto", "My blend")
+
+    def test_duplicate_name_is_refused(self, lab_db):
+        app = self.open_tab()
+        next(t for t in app.text_input if t.key == "lab_name_french_loto").set_value("Frequency Analysis")
+        next(b for b in app.button if b.key == "lab_save_french_loto").click()
+        app.run()
+        assert any("already exists" in e.value for e in app.error)

@@ -18,13 +18,21 @@ import random
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
 from src.core.game_rules import EUROMILLIONS, FRENCH_LOTO, RulePeriod, rules_for
+from src.core.strategy_registry import (
+    Generator,
+    Grid,
+    Strategy,
+    all_strategies,
+    method_generator,
+    next_draw_rules,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,26 +44,8 @@ NO_DIFFERENCE = "no different from chance"
 BETTER = "better than chance"
 WORSE = "worse than chance"
 
-# Display name -> method of the strategy class (same names for both games)
-STRATEGY_METHODS = [
-    ("Frequency Analysis", "frequency_strategy"),
-    ("Risk/Reward Balance", "risk_reward_strategy"),
-    ("Markov Chain Model", "markov_strategy"),
-    ("Time Series Analysis", "time_series_strategy"),
-    ("Bayesian Inference", "bayesian_strategy"),
-    ("Coverage Optimization", "coverage_optimization_strategy"),
-    ("Temporal Patterns", "temporal_pattern_strategy"),
-    ("Stratified Sampling", "stratified_sampling_strategy"),
-    ("Anti-Cognitive Bias", "cognitive_bias_strategy"),
-    ("Mixed Strategy", "mixed_strategy"),
-]
-
 _BONUS_COLUMNS = {EUROMILLIONS: ["s1", "s2"], FRENCH_LOTO: ["lucky"]}
 _TABLES = {EUROMILLIONS: "euromillions_drawings", FRENCH_LOTO: "french_loto_drawings"}
-
-Grid = Tuple[Tuple[int, ...], Tuple[int, ...]]  # (numbers, bonus numbers)
-Generator = Callable[[pd.DataFrame, int], List[Grid]]
-
 
 @dataclass(frozen=True)
 class Chance:
@@ -99,40 +89,11 @@ def chance_expectation(game: str, day: date) -> Chance:
     return _chance(game, rules)
 
 
-def _to_grid(combination: dict) -> Grid:
-    """Normalize the two result formats returned by the strategy classes."""
-    numbers = combination.get("numbers")
-    if numbers is None:
-        numbers = combination["main_numbers"]
-    bonus = combination.get("stars")
-    if bonus is None:
-        lucky = combination.get("lucky_number", combination.get("lucky"))
-        bonus = [lucky]
-    return tuple(int(n) for n in numbers), tuple(int(b) for b in bonus)
-
-
-def strategy_generator(game: str, method: str) -> Generator:
-    """Grid generator running one strategy method on the training draws."""
-
-    def generate(training: pd.DataFrame, count: int) -> List[Grid]:
-        if game == EUROMILLIONS:
-            from src.core.statistics import EuromillionsStatistics
-            from src.core.strategies import PredictionStrategies
-            engine = PredictionStrategies(EuromillionsStatistics(training))
-        else:
-            from src.core.french_loto_statistics import FrenchLotoStatistics
-            from src.core.french_loto_strategy import FrenchLotoStrategy
-            engine = FrenchLotoStrategy(FrenchLotoStatistics(training))
-        return [_to_grid(c) for c in getattr(engine, method)(num_combinations=count)]
-
-    return generate
-
-
 def random_generator(game: str, rng: random.Random) -> Generator:
     """Uniform random grids for the rules following the training draws."""
 
     def generate(training: pd.DataFrame, count: int) -> List[Grid]:
-        rules = rules_for(game, pd.Timestamp(training["date"].max()).date())
+        rules = next_draw_rules(game, training)
         return [
             (tuple(rng.sample(range(1, rules.main_max + 1), rules.main_count)),
              tuple(rng.sample(range(1, rules.bonus_max + 1), rules.bonus_count)))
@@ -259,9 +220,12 @@ def evaluate_strategies(
     grids_per_draw: int = 5,
     refit_every: int = 5,
     seed: int = 42,
-    strategies: Optional[Sequence[Tuple[str, str]]] = None,
+    strategies: Optional[Sequence[Union[Strategy, Tuple[str, Union[str, Generator]]]]] = None,
 ) -> pd.DataFrame:
     """Backtest every strategy and the random baseline, best average first.
+
+    `strategies` defaults to the whole registry of the game. Items are registry
+    strategies, or (name, generator), or (name, method of the strategy class).
 
     `p_adjusted` is the Holm-corrected p-value across the strategies: with
     ten strategies, one looks "significant" by luck alone about 40% of the
@@ -271,8 +235,10 @@ def evaluate_strategies(
     random.seed(seed)
     np.random.seed(seed)
 
-    runs = [(name, strategy_generator(game, method))
-            for name, method in (strategies if strategies is not None else STRATEGY_METHODS)]
+    runs = []
+    for item in (strategies if strategies is not None else all_strategies(game)):
+        name, generate = (item.name, item.generate) if isinstance(item, Strategy) else item
+        runs.append((name, method_generator(game, generate) if isinstance(generate, str) else generate))
     runs.append((RANDOM_BASELINE, random_generator(game, random.Random(seed))))
 
     rows = []
@@ -307,6 +273,19 @@ def evaluate_strategies(
     return results.sort_values("avg_score", ascending=False, na_position="last").reset_index(drop=True)
 
 
+def load_draws(game: str) -> pd.DataFrame:
+    """Every draw of a game stored in the database, most recent first."""
+    from src.core.database import get_db_connection
+
+    conn = get_db_connection()
+    if not conn:
+        raise RuntimeError("Could not connect to database")
+    try:
+        return pd.read_sql(f"SELECT * FROM {_TABLES[game]} ORDER BY date DESC", conn)
+    finally:
+        conn.close()
+
+
 def quick_backtest(
     lottery_type: str = EUROMILLIONS,
     num_predictions: int = 5,
@@ -321,16 +300,26 @@ def quick_backtest(
         test_draws: number of most recent draws used as test set
         refit_every: draws between two regenerations of the grids
     """
-    from src.core.database import get_db_connection
-
-    conn = get_db_connection()
-    if not conn:
-        raise RuntimeError("Could not connect to database")
-    data = pd.read_sql(f"SELECT * FROM {_TABLES[lottery_type]} ORDER BY date DESC", conn)
     return evaluate_strategies(
-        data, lottery_type, test_draws=test_draws,
+        load_draws(lottery_type), lottery_type, test_draws=test_draws,
         grids_per_draw=num_predictions, refit_every=refit_every,
     )
+
+
+def _load_saved_strategies() -> None:
+    """Add the combined strategies saved from the lab to the registry (the app does it itself)."""
+    from src.core.database import get_session
+    from src.core.strategy_lab import sync_saved_strategies
+
+    session = get_session()
+    if session is None:
+        return
+    try:
+        sync_saved_strategies(session)
+    except Exception as exc:  # e.g. a database created before the lab existed
+        logger.warning("Saved strategies not loaded: %s", exc)
+    finally:
+        session.close()
 
 
 def main() -> None:
@@ -342,6 +331,7 @@ def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING)
+    _load_saved_strategies()
     results = quick_backtest(args.game, args.grids, args.test_draws, args.refit_every)
     columns = ["strategy", "avg_score", "expected_score", "edge", "win_rate",
                "expected_win_rate", "p_value", "p_adjusted", "verdict"]

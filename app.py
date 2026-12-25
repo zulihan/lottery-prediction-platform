@@ -14,6 +14,7 @@ from src.ui import (
     sidebar,
     statistics,
     strategy_generation,
+    strategy_lab,
     strategy_performance,
     visualizations,
 )
@@ -52,6 +53,7 @@ def main():
         st.session_state.french_loto_data = None
 
     sidebar.render()
+    strategy_lab.sync_registry()  # saved strategies are known to every tab
 
     # Create tabs for different application functionalities
     tabs = st.tabs([
@@ -64,6 +66,7 @@ def main():
         "Failure Analysis",  # NEW
         "Add Latest Draw",
         "Strategy Performance",
+        "Strategy Lab",
     ])
 
     with tabs[0]:
@@ -84,6 +87,8 @@ def main():
         add_draw.render()
     with tabs[8]:
         strategy_performance.render()
+    with tabs[9]:
+        strategy_lab.render()
 
 
 if __name__ == "__main__":
