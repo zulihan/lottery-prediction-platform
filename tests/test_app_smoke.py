@@ -16,6 +16,7 @@ GAMES = {"Euromillions", "French Loto"}
 TABS = [
     "Data Overview", "Statistics", "Strategy Generation", "My Grids", "Results Analysis",
     "Visualizations", "Failure Analysis", "Add Latest Draw", "Strategy Performance", "Strategy Lab",
+    "Unpopular Grids",
 ]
 
 
@@ -230,3 +231,28 @@ class TestStrategyLab:
         next(b for b in app.button if b.key == "lab_save_french_loto").click()
         app.run()
         assert any("already exists" in e.value for e in app.error)
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+class TestUnpopularGrids:
+    """The Unpopular Grids tab on the real database (read only)."""
+
+    @pytest.mark.parametrize("game, key, bonus", [
+        ("Euromillions", "euromillions", "Stars"), ("French Loto", "french_loto", "Lucky number")])
+    def test_popularity_check_and_generation(self, game, key, bonus):
+        app = start_app(load_data=False)
+        next(r for r in app.radio if r.key == "popularity_game").set_value(game)
+        app.run()
+        assert problems(app) == []
+        check = next(d.value for d in app.dataframe if "Ratio" in d.value.columns)
+        # Unpopular draws paid more. The ranks share one prediction, hence the median, not each rank.
+        assert check["Ratio"].median() > 1.1
+
+        next(b for b in app.button if b.key == f"popularity_generate_{key}").click()
+        app.run()
+        assert problems(app) == []
+        grids = next(d.value for d in app.dataframe if "Players sharing it" in d.value.columns)
+        assert len(grids) == 5 and bonus in grids.columns
+        assert grids["Players sharing it"].is_monotonic_increasing
+        assert grids["Players sharing it"].iloc[0] < 1

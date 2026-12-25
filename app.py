@@ -10,6 +10,7 @@ from src.ui import (
     data_overview,
     failure_analysis,
     my_grids,
+    popularity,
     results_analysis,
     sidebar,
     statistics,
@@ -67,6 +68,7 @@ def main():
         "Add Latest Draw",
         "Strategy Performance",
         "Strategy Lab",
+        "Unpopular Grids",
     ])
 
     with tabs[0]:
@@ -89,6 +91,8 @@ def main():
         strategy_performance.render()
     with tabs[9]:
         strategy_lab.render()
+    with tabs[10]:
+        popularity.render()
 
 
 if __name__ == "__main__":
